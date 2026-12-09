@@ -2,11 +2,25 @@
 
 A small menu bar app that stops the white flashing on MacBook Pro Touch Bars in low light, by letting you set the Touch Bar brightness yourself.
 
-> **Only tested on one machine:** 13" MacBook Pro M1, 2020 (MacBookPro17,1), macOS 15.5. It may work on other Touch Bar Macs, but that is untested. It uses private Apple APIs, which a macOS update can change.
+> **Tested on two machines:**
+> - 13" MacBook Pro M1, 2020 (MacBookPro17,1), macOS 15.5, through Apple's private CoreBrightness and DFRBrightness classes.
+> - 13" MacBook Pro Intel with the T2 chip, 2020 (MacBookPro16,2), macOS 26.3.1, through the Touch Bar's USB HID backlight (see below). Checked there: detection, setting 60% (read back as 219.0 nits), and restoring automatic brightness on quit and after a force-quit. Not checked: that the flicker is gone over time, and a full sleep/wake cycle.
+>
+> It may work on other Touch Bar Macs, but that is untested. It relies on undocumented behaviour, which a macOS update can change.
+
+## Intel Macs with a T2 chip
+
+On these Macs macOS does not list the Touch Bar as a CoreBrightness display, so the Apple-silicon method finds nothing. Hestia then looks for the built-in USB HID device "Touch Bar Backlight" (05ac:8102, usage page 0xff12) and sets its brightness and its automatic mode through IOKit HID feature reports. It only writes to a device that answers like the Touch Bar backlight, and every write is read back.
+
+Differences on Intel/T2:
+
+- **Dim before turning off** and **Turn off Touch Bar** are greyed out. The T2 keeps its own idle dimming and switch-off, and Hestia leaves them alone, so the dim stage 30 to 45 seconds after your last input is still the macOS one.
+- There is no ambient light reading in the menu.
+- Quit, crash and force-quit restore automatic brightness, as on Apple silicon.
 
 ## Credits
 
-The idea of skipping the dim stage comes from [c0ldsheep/macbook-touch-bar-flicker-fix](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix).
+The idea of skipping the dim stage comes from [c0ldsheep/macbook-touch-bar-flicker-fix](https://github.com/c0ldsheep/macbook-touch-bar-flicker-fix), which also documents the T2 USB HID backlight protocol used for Intel Macs (`docs/TECHNICAL.md`).
 
 ## The problem
 
@@ -56,7 +70,7 @@ Move the app to its final place before you turn on **Open at Login**.
 
 ## Safety
 
-When the app quits, crashes or is force-quit, the Touch Bar goes back to macOS defaults: switched on, automatic brightness on, normal idle dimming. A small helper process (`HestiaGuard`) does this even if the app itself crashes, and both read the settings back to confirm them. If the bar ever stays dark, open the app and quit it again, or restart the Mac.
+When the app quits, crashes or is force-quit, the Touch Bar goes back to macOS defaults: switched on, automatic brightness on, normal idle dimming (on Intel/T2: automatic brightness on). A small helper process (`HestiaGuard`) does this even if the app itself crashes, and both read the settings back to confirm them. If the bar ever stays dark, open the app and quit it again, or restart the Mac.
 
 ## License
 
