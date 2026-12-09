@@ -11,8 +11,16 @@
 // Log: ~/Library/Logs/Hestia.log, one file, only the last 5 minutes are kept.
 // Uses Apple's private CoreBrightness (BrightnessSystemClient) and DFRBrightness (DFRBrightnessClient) classes. No sudo, SIP stays on.
 //
+// Two backends, picked at launch:
+//   - Apple silicon: the Touch Bar is a CoreBrightness display (CBDisplayType 3), driven through the classes above.
+//   - Intel with the T2 chip: macOS lists no CoreBrightness display for the Touch Bar (getDFRDisplayID is -1). Its backlight is
+//     the built-in USB HID device "Touch Bar Backlight" (05ac:8102, usage page 0xff12), driven through IOKit HID feature
+//     reports. Only the brightness and its automatic mode are controlled there; the T2 keeps its own idle dimming and switch-off.
+//     Protocol as documented by github.com/c0ldsheep/macbook-touch-bar-flicker-fix (docs/TECHNICAL.md) and checked on a MacBookPro16,2.
+//
 // Build: ./build.sh  ->  Hestia.app
 #import <Cocoa/Cocoa.h>
+#import <IOKit/hid/IOHIDManager.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <dlfcn.h>
 #include <libproc.h>
@@ -43,8 +51,108 @@ static const CGFloat kWidth = 270;
 static BrightnessSystemClient *B;
 static DFRBrightnessClient *D;
 static unsigned long long Disp;
+static BOOL Intel;  // YES on an Intel Mac with the T2 chip: the Touch Bar is driven through its USB HID backlight, not CoreBrightness
 
 typedef struct { long long step, state; BOOL autoOn; double level, nits, lux, systemNits; } TBState;
+
+#pragma mark Intel/T2 backlight (USB HID)
+
+// Feature report 4 (116 bytes): byte 3 is 2 = automatic, 1 = manual; the LE32 at bytes 4 and 8 are the lowest and highest level in milli-nits.
+// Feature report 3 (14 bytes): GET returns the live level as LE32 milli-nits at byte 2; SET with byte 1 = 2 sets an absolute level there.
+// The handle is opened on first use and dropped on any error, because the T2 can re-enumerate its USB devices (sleep/wake).
+static IOHIDDeviceRef TBHID;
+
+static void HIDClose(void) {
+  if (TBHID) {
+    IOHIDDeviceClose(TBHID, 0);
+    CFRelease(TBHID);
+    TBHID = NULL;
+  }
+}
+
+static IOHIDDeviceRef HIDDevice(void) {
+  if (TBHID) return TBHID;
+  IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, 0);
+  if (!manager) return NULL;
+  IOHIDManagerSetDeviceMatching(manager, (__bridge CFDictionaryRef) @{
+    @"VendorID" : @0x05ac, @"ProductID" : @0x8102, @"PrimaryUsagePage" : @0xff12, @"PrimaryUsage" : @1
+  });
+  CFSetRef devices = IOHIDManagerCopyDevices(manager);
+  if (devices) {
+    for (id object in (__bridge NSSet *)devices) {
+      IOHIDDeviceRef device = (__bridge IOHIDDeviceRef)object;
+      if (IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {  // shared access, TouchBarServer keeps its own
+        TBHID = (IOHIDDeviceRef)CFRetain(device);
+        break;
+      }
+    }
+    CFRelease(devices);
+  }
+  CFRelease(manager);
+  return TBHID;
+}
+
+static uint32_t LE32(const uint8_t *b) { return b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24); }
+
+static BOOL HIDGet(uint8_t report, uint8_t *bytes, CFIndex length) {
+  IOHIDDeviceRef device = HIDDevice();
+  CFIndex actual = length;
+  if (device && IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, report, bytes, &actual) == kIOReturnSuccess && actual == length &&
+      bytes[0] == report)
+    return YES;
+  HIDClose();
+  return NO;
+}
+
+static BOOL HIDSet(uint8_t report, const uint8_t *bytes, CFIndex length) {
+  IOHIDDeviceRef device = HIDDevice();
+  if (device && IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, report, bytes, length) == kIOReturnSuccess) return YES;
+  HIDClose();
+  return NO;
+}
+
+// Report 4, accepted only if it looks like the Touch Bar backlight, so a device that merely shares the IDs is never written to.
+static BOOL HIDCaps(uint8_t caps[116]) {
+  if (!HIDGet(4, caps, 116)) return NO;
+  uint32_t lo = LE32(caps + 4), hi = LE32(caps + 8);
+  return caps[1] == 1 && caps[2] == 0 && (caps[3] == 1 || caps[3] == 2) && lo > 0 && hi > lo && hi <= 2000000;
+}
+
+static BOOL HIDAutoOn(void) {
+  uint8_t caps[116];
+  return HIDCaps(caps) && caps[3] == 2;
+}
+
+// Read-modify-write of report 4 (only byte 3 changes), then read back.
+static BOOL HIDSetAuto(BOOL on) {
+  uint8_t caps[116], check[116];
+  if (!HIDCaps(caps)) return NO;
+  caps[3] = on ? 2 : 1;
+  if (!HIDSet(4, caps, sizeof caps)) return NO;
+  return HIDCaps(check) && check[3] == caps[3];
+}
+
+// level is 0...1 of the panel's own range (about 12 to 357 nits on the test machine); the T2 takes absolute milli-nits.
+static BOOL HIDSetLevel(double level) {
+  uint8_t caps[116], now[14], value[14] = {3, 2};
+  if (!HIDCaps(caps)) return NO;
+  double lo = LE32(caps + 4), hi = LE32(caps + 8);
+  uint32_t target = (uint32_t)llround(lo + MIN(MAX(level, 0.0), 1.0) * (hi - lo));
+  for (int i = 0; i < 4; i++) value[2 + i] = (target >> (8 * i)) & 0xff;
+  if (caps[3] == 2 && !HIDSetAuto(NO)) return NO;  // a manual level only sticks with automatic mode off
+  if (!HIDSet(3, value, sizeof value)) return NO;
+  return HIDGet(3, now, sizeof now) && llabs((long long)LE32(now + 2) - (long long)target) <= 2000;
+}
+
+static BOOL HIDRead(double *level, double *nits, BOOL *autoOn) {
+  uint8_t caps[116], now[14];
+  if (!HIDCaps(caps) || !HIDGet(3, now, sizeof now)) return NO;
+  double lo = LE32(caps + 4), hi = LE32(caps + 8), current = LE32(now + 2);
+  *level = (current - lo) / (hi - lo);
+  *nits = current / 1000.0;
+  *autoOn = caps[3] == 2;
+  return YES;
+}
 
 #pragma mark Shared by app and guardian
 
@@ -53,13 +161,33 @@ static BOOL Connect(void) {
   dlopen("/System/Library/PrivateFrameworks/DFRBrightness.framework/DFRBrightness", RTLD_NOW);
   B = [NSClassFromString(@"BrightnessSystemClient") new];
   D = [NSClassFromString(@"DFRBrightnessClient") new];
-  if (!B || !D) return NO;
-  Disp = (unsigned long long)[D getDFRDisplayID];
-  // Never touch a display that is not the Touch Bar (CBDisplayType 3; the main screen is 0).
-  return [[B copyPropertyForKey:@"CBDisplayType" andDisplay:Disp] intValue] == 3;
+  Intel = NO;
+  if (B && D) {
+    Disp = (unsigned long long)[D getDFRDisplayID];
+    // Never touch a display that is not the Touch Bar (CBDisplayType 3; the main screen is 0).
+    if ([[B copyPropertyForKey:@"CBDisplayType" andDisplay:Disp] intValue] == 3) return YES;
+  }
+  // No CoreBrightness Touch Bar (Intel with a T2 chip): use its USB HID backlight, if it is there and answers like one.
+  uint8_t caps[116];
+  Intel = HIDCaps(caps);
+  return Intel;
 }
 
-static BOOL AutoOn(void) { return [[B copyPropertyForKey:@"DisplayBrightnessAuto" andDisplay:Disp] boolValue]; }
+// The three operations below hide the backend: the app and the guardian only talk to these.
+static BOOL AutoOn(void) {
+  if (Intel) return HIDAutoOn();
+  return [[B copyPropertyForKey:@"DisplayBrightnessAuto" andDisplay:Disp] boolValue];
+}
+
+static BOOL SetAuto(BOOL on) {
+  if (Intel) return HIDSetAuto(on);
+  return [B setProperty:@(on) withKey:@"DisplayBrightnessAuto" andDisplay:Disp];
+}
+
+static BOOL SetLevel(double level) {
+  if (Intel) return HIDSetLevel(level);
+  return [B setProperty:@{@"Brightness" : @(level)} withKey:@"DisplayBrightness" andDisplay:Disp];
+}
 
 static NSString *LogPath(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Hestia.log"]; }
 
@@ -92,13 +220,16 @@ static BOOL RestoreDefaults(NSString *who) {
   long long state = 0, step = 0;
   BOOL autoOn = NO;
   for (int attempt = 1; attempt <= 5; attempt++) {
-    if ([D displayState] != 2) [D turnOnWithPeriod:0.2f];
-    if ([D getDimmingStep] != 1) [D dimToStep:1];
-    if (!AutoOn()) [B setProperty:@YES withKey:@"DisplayBrightnessAuto" andDisplay:Disp];
+    if (!Intel) {  // on Intel/T2 the panel power and the dimming step belong to the T2 and are never changed here
+      if ([D displayState] != 2) [D turnOnWithPeriod:0.2f];
+      if ([D getDimmingStep] != 1) [D dimToStep:1];
+    }
+    if (!AutoOn()) SetAuto(YES);
     usleep(300000);
-    state = [D displayState], step = [D getDimmingStep], autoOn = AutoOn();
+    state = Intel ? 2 : [D displayState], step = Intel ? 1 : [D getDimmingStep], autoOn = AutoOn();
     if (state == 2 && step == 1 && autoOn) {
-      LogLine([NSString stringWithFormat:@"%@: restored macOS defaults, verified (panel on, normal step, auto-brightness on; attempt %d)", who, attempt]);
+      LogLine([NSString stringWithFormat:@"%@: restored macOS defaults, verified (%@auto-brightness on; attempt %d)", who,
+                                         Intel ? @"" : @"panel on, normal step, ", attempt]);
       return YES;
     }
   }
@@ -178,6 +309,7 @@ static int GuardMain(pid_t app) {
 }
 
 - (NSString *)describe:(TBState)s {
+  if (Intel) return [NSString stringWithFormat:@"%.0f%% · %.0f nits, adaptive %@ (Intel/T2 backlight)", s.level * 100, s.nits, s.autoOn ? @"on" : @"off"];
   static NSString *const steps[] = {@"?", @"normal", @"dim", @"?", @"idle-off"};
   return [NSString stringWithFormat:@"%.0f%% · %.0f nits, lux %.0f, system ≈ %.0f nits, adaptive %@, panel %@, %@", s.level * 100,
                                     s.nits, s.lux, s.systemNits,
@@ -188,6 +320,12 @@ static int GuardMain(pid_t app) {
 #pragma mark Touch Bar
 
 - (TBState)read {
+  if (Intel) {  // the T2 owns the idle dimming and the power state: report "normal, on" and only read the brightness
+    double level = 0, nits = 0;
+    BOOL autoOn = NO;
+    if (!HIDRead(&level, &nits, &autoOn)) return (TBState){1, 2, NO, 0, 0, NAN, NAN};
+    return (TBState){1, 2, autoOn, level, nits, NAN, NAN};
+  }
   NSDictionary *br = [B copyPropertyForKey:@"DisplayBrightness" andDisplay:Disp];
   double lux = [[B copyPropertyForKey:@"Lux" andDisplay:Disp] doubleValue];
   return (TBState){[D getDimmingStep], [D displayState], AutoOn(), [br[@"Brightness"] doubleValue], [br[@"Nits"] doubleValue], lux,
@@ -198,6 +336,7 @@ static int GuardMain(pid_t app) {
 // points E -> L, lux -> nits, piecewise linear, clamped to the panel range). Matches the live value when adaptive is on,
 // apart from macOS's sensor filtering and ramps.
 - (double)systemNitsForLux:(double)lux {
+  if (Intel) return NAN;
   NSDictionary *c = [B copyPropertyForKey:@"ALSCurveInfo" andDisplay:Disp];
   NSMutableArray<NSValue *> *pts = [NSMutableArray array];
   for (NSString *k in @[ @"0a", @"0b", @"1", @"2" ]) {  // keep only points with rising lux (E1 is 0 = unused here)
@@ -224,19 +363,18 @@ static int GuardMain(pid_t app) {
 
 - (double)level { return MIN(MAX([_ud doubleForKey:@"level"], kMinLevel), kMaxLevel); }  // defaults can be edited by hand
 
-- (void)setLevel:(double)level {
-  [B setProperty:@{@"Brightness" : @(level)} withKey:@"DisplayBrightness" andDisplay:Disp];
-}
+- (void)setLevel:(double)level { SetLevel(level); }
 
 - (void)apply {
-  [B setProperty:@([_ud boolForKey:@"adaptive"]) withKey:@"DisplayBrightnessAuto" andDisplay:Disp];
+  SetAuto([_ud boolForKey:@"adaptive"]);
   if (![_ud boolForKey:@"adaptive"]) [self setLevel:[self level]];
-  if ([_ud boolForKey:@"off"]) [D turnOffWithPeriod:0.2f];
+  if ([_ud boolForKey:@"off"] && !Intel) [D turnOffWithPeriod:0.2f];  // no host-side power control on Intel/T2
 }
 
 // A dimming step forced from outside TouchBarServer's own idle cycle leaves it out of sync: it thinks the bar is awake,
 // so key presses no longer wake it (seen during development). If there is input after idle-off and the bar stays off, wake it.
 - (void)wakeIfStuck:(long long)step {
+  if (Intel) return;  // we never force a dimming step there, so TouchBarServer cannot get out of sync
   CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
   if (step != 4 || [_ud boolForKey:@"off"]) { _idleOffSince = _inputSinceIdle = 0; return; }
   if (!_idleOffSince) _idleOffSince = now;
@@ -252,8 +390,10 @@ static int GuardMain(pid_t app) {
 // macOS keeps changing the bar on its own (idle dimming, waking it on input, ambient light), so watch and correct.
 - (void)tick {
   if (!_active) return;
-  long long step = [D getDimmingStep], state = [D displayState];
-  if ([_ud boolForKey:@"off"]) {
+  long long step = Intel ? 1 : [D getDimmingStep], state = Intel ? 2 : [D displayState];
+  if (Intel) {
+    // Idle dimming and switch-off stay with the T2: there is nothing to correct on the host side.
+  } else if ([_ud boolForKey:@"off"]) {
     if (state == 2 && (step == 1 || step == 2)) { [D turnOffWithPeriod:0.1f]; _rewakes++; }
   } else if (step == 2 && ![_ud boolForKey:@"dimBeforeOff"]) {
     [D dimToStep:4];  // skip the dim stage and go straight to idle-off (approach from github.com/c0ldsheep/macbook-touch-bar-flicker-fix)
@@ -263,7 +403,7 @@ static int GuardMain(pid_t app) {
   ++_ticks;
   if (_ticks % 5 == 0) [self trackRisk:[self read]];
   if (_ticks % 20 == 0 && ![_ud boolForKey:@"adaptive"] && AutoOn()) {
-    [self log:@"macOS turned auto-brightness back on; re-applied fixed %.0f%%", [self level] * 100];
+    [self log:@"macOS turned auto-brightness back on (or the level reset); re-applied fixed %.0f%%", [self level] * 100];
     [self apply];
   }
   if (_ticks % 100 == 0) LogLine(nil);  // drop entries older than kLogWindow even when nothing new is logged
@@ -427,12 +567,15 @@ static int GuardMain(pid_t app) {
   BOOL off = [_ud boolForKey:@"off"];
   _nits.stringValue = off ? @"Off" : [NSString stringWithFormat:@"%.0f%% · %.0f nits", s.level * 100, s.nits];
   _nits.textColor = !off && s.nits < kFlickerNits ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
-  _ambient.stringValue = [NSString stringWithFormat:@"Ambient %.0f lux · macOS auto: %.0f nits", s.lux, s.systemNits];
+  _ambient.stringValue = Intel ? @"Intel/T2 Touch Bar: no ambient light reading"
+                               : [NSString stringWithFormat:@"Ambient %.0f lux · macOS auto: %.0f nits", s.lux, s.systemNits];
   // While adaptive, macOS sets the level: the slider is greyed out and just follows it.
   BOOL adaptive = [_ud boolForKey:@"adaptive"];
   if (adaptive && !off && s.level > 0) _slider.doubleValue = s.level;
   _slider.enabled = !off && !adaptive;
-  _adaptive.enabled = _dim.enabled = !off;
+  _adaptive.enabled = !off;
+  _dim.enabled = !off && !Intel;  // on Intel/T2 the T2 handles idle dimming...
+  _off.enabled = !Intel;          // ...and has no host-side power control
 }
 
 - (void)syncControls {
@@ -456,7 +599,7 @@ static int GuardMain(pid_t app) {
   if ([_ud boolForKey:@"adaptive"]) {  // a manual level means manual control (normally unreachable: the slider is disabled)
     [_ud setBool:NO forKey:@"adaptive"];
     _adaptive.state = NSControlStateValueOff;
-    [B setProperty:@NO withKey:@"DisplayBrightnessAuto" andDisplay:Disp];
+    SetAuto(NO);
     [self log:@"adjust brightness in low light: off (slider used)"];
   }
   [_ud setDouble:s.doubleValue forKey:@"level"];
@@ -476,7 +619,8 @@ static int GuardMain(pid_t app) {
     [self log:@"dim before turning off: %@", on ? @"on" : @"off"];
   } else if (s == _off) {
     [_ud setBool:on forKey:@"off"];
-    if (on) [D turnOffWithPeriod:0.2f];
+    if (Intel) {  // the switch is disabled there; never reached, but never drive the panel power on Intel/T2
+    } else if (on) [D turnOffWithPeriod:0.2f];
     else { [D turnOnWithPeriod:0.2f]; [self apply]; }
     [self log:@"turn off Touch Bar: %@", on ? @"on" : @"off"];
   }
@@ -517,7 +661,7 @@ static int GuardMain(pid_t app) {
     [self log:@"no Touch Bar display found; exiting"];
     NSAlert *a = [NSAlert new];
     a.messageText = @"No Touch Bar found";
-    a.informativeText = @"This Mac has no Touch Bar, or this macOS version no longer provides the brightness controls this app uses.";
+    a.informativeText = @"This Mac has no Touch Bar, or this macOS version no longer provides the brightness controls this app uses (CoreBrightness on Apple silicon, the T2 backlight device on Intel).";
     [a runModal];
     [NSApp terminate:nil];
     return;
@@ -536,7 +680,7 @@ static int GuardMain(pid_t app) {
   _item.button.image = [NSImage imageWithSystemSymbolName:@"light.max" accessibilityDescription:@"Hestia: Touch Bar Brightness"];
   [self buildMenu];
   [self apply];
-  [self log:@"started: %@", [self describe:[self read]]];
+  [self log:@"started (%s): %@", Intel ? "Intel/T2 USB HID backlight" : "CoreBrightness", [self describe:[self read]]];
 
   // kill/Ctrl-C/hangup go through the normal quit path. SIGKILL and crashes cannot be caught here; the guardian covers them.
   NSMutableArray *sources = [NSMutableArray array];
@@ -557,7 +701,11 @@ static int GuardMain(pid_t app) {
   [NSRunLoop.mainRunLoop addTimer:t forMode:NSRunLoopCommonModes];  // keep running while the menu is open
 }
 
-- (void)woke:(NSNotification *)n { if (_active) [self apply]; }
+- (void)woke:(NSNotification *)n {
+  if (!_active) return;
+  HIDClose();  // the T2 may have re-enumerated its USB devices while asleep: open the backlight again
+  [self apply];
+}
 
 // Quit, logout, restart, shutdown and the signals above all end up here. The guardian then verifies once more.
 - (void)applicationWillTerminate:(NSNotification *)n {

@@ -21,7 +21,7 @@ cat >"$APP/Contents/Info.plist" <<'PLIST'
   <key>NSHumanReadableCopyright</key><string>GPL-3.0-or-later</string>
 </dict></plist>
 PLIST
-clang -fobjc-arc -O2 -Wall -framework Cocoa -framework ServiceManagement Hestia.m -o "$APP/Contents/MacOS/Hestia"
+clang -fobjc-arc -O2 -Wall -framework Cocoa -framework ServiceManagement -framework IOKit Hestia.m -o "$APP/Contents/MacOS/Hestia"
 # Same binary under its own name: the guardian that restores the bar if the app dies (own name, so killing the app by name spares it)
 cp "$APP/Contents/MacOS/Hestia" "$APP/Contents/MacOS/HestiaGuard"
 codesign --force --sign - "$APP/Contents/MacOS/HestiaGuard"
